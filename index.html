@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Multiplayer Shared Tile World Arena</title>
+    <!-- Import MQTT over WebSockets -->
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+    <style>
+        /* --- THEME & LAYOUT --- */
+        :root {
+            --primary: #2563eb; --bg: #0f172a; --surface: #1e293b;
+            --text: #f8fafc; --border: #334155;
+        }
+        body {
+            font-family: -apple-system, sans-serif;
+            background: var(--bg); color: var(--text);
+            display: flex; flex-direction: column; align-items: center;
+            justify-content: center; min-height: 100vh; margin: 0; padding: 1rem;
+        }
+        .app-container {
+            background: var(--surface); width: 100%; max-width: 440px;
+            border-radius: 12px; padding: 1.5rem; border: 1px solid var(--border);
+            display: flex; flex-direction: column; gap: 1rem;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.3);
+        }
+        h2 { margin: 0; font-size: 1.25rem; text-align: center; }
+        
+        /* --- INPUTS & TOOLBAR --- */
+        .input-group { display: flex; flex-direction: column; gap: 0.5rem; }
+        .input-group label { font-size: 0.8rem; font-weight: 600; color: #94a3b8; }
+        input {
+            padding: 0.75rem 1rem; border: 1px solid var(--border); border-radius: 8px;
+            background: #0f172a; color: white; outline: none; transition: 0.2s;
+        }
+        input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37,99,235,0.2); }
+        .toolbar {
+            display: flex; justify-content: space-between; align-items: center;
+            background: #0f172a; padding: 0.5rem 0.75rem; border-radius: 8px;
+            border: 1px solid var(--border); font-size: 0.8rem; color: #94a3b8; flex-wrap: wrap; gap: 0.5rem;
+        }
+        .toolbar-actions { display: flex; align-items: center; gap: 0.5rem; width: 100%; justify-content: space-between; }
+        
+        /* --- BUTTONS --- */
+        .btn-action {
+            background: var(--primary); color: white; border: none; padding: 0.3rem 0.6rem;
+            border-radius: 4px; font-size: 0.75rem; font-weight: bold; cursor: pointer;
+            transition: background 0.2s;
+        }
+        .btn-action:hover { background: #1d4ed8; }
+        .btn-danger {
+            background: #ef4444; color: white; border: none; padding: 0.3rem 0.6rem;
+            border-radius: 4px; font-size: 0.75rem; font-weight: bold; cursor: pointer;
+            transition: background 0.2s;
+        }
+        .btn-danger:hover { background: #dc2626; }
+
+        /* --- COLOR PALETTE --- */
+        .palette { display: flex; gap: 4px; }
+        .palette-btn {
+            width: 24px; height: 24px; border-radius: 4px; cursor: pointer;
+            border: 2px solid transparent; transition: transform 0.1s;
+        }
+        .palette-btn.active { border-color: #fff; transform: scale(1.1); }
+
+        /* --- CANVAS --- */
+        .canvas-wrapper {
+            background: #000; border: 4px solid var(--border); border-radius: 8px;
+            overflow: hidden; aspect-ratio: 320 / 200; position: relative; touch-action: none;
+        }
+        canvas { width: 100%; height: 100%; image-rendering: pixelated; }
+        
+        /* --- CHAT & USER LISTS --- */
+        .user-box {
+            background: #000; border: 1px solid var(--border); border-radius: 8px;
+            padding: 0.75rem; font-family: monospace; font-size: 0.8rem;
+            color: #38bdf8; height: 50px; overflow-y: auto;
+        }
+        .chat-container {
+            background: #000; border: 1px solid var(--border); border-radius: 8px;
+            display: flex; flex-direction: column; overflow: hidden;
+        }
+        .chat-box {
+            padding: 0.75rem; font-size: 0.85rem; height: 80px;
+            overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+        }
+        .chat-message span { font-weight: bold; color: #f59e0b; }
+        .chat-container input { border: none; border-top: 1px solid var(--border); border-radius: 0; }
+        .status { font-size: 0.75rem; color: #10b981; text-align: center; font-family: monospace; }
+    </style>
+</head>
+<body>
+
+    <div class="app-container">
+        <h2>Multiplayer Shared Tile World</h2>
+        
+        <!-- User Identity -->
+        <div class="input-group">
+            <label>Your Name (Changes Live)</label>
+            <input type="text" id="tabNameInput" placeholder="Enter your name...">
+        </div>
+
+        <!-- Active Users Panel -->
+        <div class="input-group">
+            <label>Active Users (Live Coordinates)</label>
+            <div id="activeUsersBox" class="user-box">Waiting for movement...</div>
+        </div>
+
+        <!-- Painting Toolbar -->
+        <div class="toolbar">
+            <div class="toolbar-actions">
+                <button class="btn-action" id="modeToggleBtn">Mode: Scroll</button>
+                <button class="btn-danger" id="clearBtn">Reset Everything</button>
+            </div>
+            <div style="margin-top: 4px; width: 100%; display: flex; justify-content: flex-end;">
+                <div class="palette" id="paletteContainer"></div>
+            </div>
+        </div>
+
+        <!-- Main Game Canvas -->
+        <div class="canvas-wrapper">
+            <canvas id="gameCanvas" width="320" height="200"></canvas>
+        </div>
+        
+        <!-- Live Chat -->
+        <div class="input-group">
+            <label>Mini Chat</label>
+            <div class="chat-container">
+                <div id="chatBox" class="chat-box"></div>
+                <input type="text" id="chatInput" placeholder="Press Enter to send...">
+            </div>
+        </div>
+
+        <div class="status" id="connectionStatus">Connecting to MQTT...</div>
+    </div>
+
+    <script>
+        // ==========================================
+        // 1. STATE & INITIALIZATION
+        // ==========================================
+        const myId = 'user_' + Math.random().toString(36).substring(2, 7);
+        const WORLD_COLS = 40, WORLD_ROWS = 25, TILE_SIZE = 16;
+        const COLORS = ['#0f172a', '#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899', '#ffffff'];
+        
+        // DOM Elements
+        const tabNameInput = document.getElementById('tabNameInput');
+        const activeUsersBox = document.getElementById('activeUsersBox');
+        const chatBox = document.getElementById('chatBox');
+        const chatInput = document.getElementById('chatInput');
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const clearBtn = document.getElementById('clearBtn');
+        const modeToggleBtn = document.getElementById('modeToggleBtn');
+        
+        // Default Name Setup
+        tabNameInput.value = 'Painter-' + myId.split('_')[1].toUpperCase();
+
+        // Game State
+        const worldTiles = new Array(WORLD_COLS * WORLD_ROWS).fill(0);
+        const tileOwners = new Array(WORLD_COLS * WORLD_ROWS).fill('');
+        const tileOwnerIds = new Array(WORLD_COLS * WORLD_ROWS).fill('');
+        let tttState = new Array(9).fill('');
+        let chatHistory = [];
+        let selectedColorIndex = 1;
+        
+        // Camera & Pointers
+        const camera = { x: 0, y: 0, maxX: (WORLD_COLS * TILE_SIZE) - 320, maxY: (WORLD_ROWS * TILE_SIZE) - 200 };
+        const activePointers = {};
+        const activeCursors = {};
+        const myCursor = { x: 0, y: 0 };
+        
+        let touchMode = 'scroll';
+        let isPanning = false;
+        let startTouchX = 0;
+        let startTouchY = 0;
+
+        modeToggleBtn.addEventListener('click', () => {
+            if (touchMode === 'scroll') {
+                touchMode = 'draw';
+                modeToggleBtn.textContent = 'Mode: Draw';
+                modeToggleBtn.style.background = '#10b981';
+            } else {
+                touchMode = 'scroll';
+                modeToggleBtn.textContent = 'Mode: Scroll';
+                modeToggleBtn.style.background = '#2563eb';
+            }
+        });
+
+        function rebuildChatBox() {
+            chatBox.innerHTML = '';
+            chatHistory.forEach(msg => addChatMessage(msg.name, msg.text));
+        }
+
+        // Dynamic Name Change Listener
+        tabNameInput.addEventListener('input', () => {
+            const newName = tabNameInput.value.trim() || 'Anonymous';
+            for (let i = 0; i < WORLD_COLS * WORLD_ROWS; i++) {
+                if (tileOwnerIds[i] === myId) {
+                    tileOwners[i] = newName;
+                }
+            }
+            chatHistory.forEach(msg => {
+                if (msg.senderId === myId) {
+                    msg.name = newName;
+                }
+            });
+            rebuildChatBox();
+
+            if (client.connected) {
+                client.publish(topic, JSON.stringify({ type: 'name_change', ownerId: myId, newName: newName, sender: myId }), { qos: 1 });
+            }
+        });
+
+        COLORS.forEach((color, index) => {
+            if (index === 0) return;
+            const btn = document.createElement('div');
+            btn.className = 'palette-btn' + (index === selectedColorIndex ? ' active' : '');
+            btn.style.backgroundColor = color;
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.palette-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                selectedColorIndex = index;
+            });
+            document.getElementById('paletteContainer').appendChild(btn);
+        });
+
+        clearBtn.addEventListener('click', () => {
+            worldTiles.fill(0);
+            tileOwners.fill('');
+            tileOwnerIds.fill('');
+            tttState.fill('');
+            chatHistory = [];
+            chatBox.innerHTML = '';
+            
+            if (client.connected) {
+                client.publish(topic, JSON.stringify({ type: 'reset', sender: myId }), { qos: 1, retain: true });
+            }
+        });
+
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter' && chatInput.value.trim() !== '') {
+                const msg = chatInput.value.trim();
+                const name = tabNameInput.value.trim() || 'Anonymous';
+                
+                chatHistory.push({ senderId: myId, name, text: msg });
+                if (chatHistory.length > 50) chatHistory.shift();
+
+                addChatMessage(name, msg);
+                
+                if (client.connected) {
+                    client.publish(topic, JSON.stringify({ type: 'chat', senderId: myId, name, text: msg, sender: myId }), { qos: 0 });
+                }
+                chatInput.value = '';
+            }
+        });
+
+        function addChatMessage(name, text) {
+            const div = document.createElement('div');
+            div.className = 'chat-message';
+            div.innerHTML = `<span>${name}:</span> ${text}`;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        function getCanvasCoords(clientX, clientY) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (clientX - rect.left) * (canvas.width / rect.width),
+                y: (clientY - rect.top) * (canvas.height / rect.height)
+            };
+        }
+
+        window.addEventListener('pointerdown', (e) => {
+            const coords = getCanvasCoords(e.clientX, e.clientY);
+            
+            myCursor.x = Math.floor(coords.x + camera.x);
+            myCursor.y = Math.floor(coords.y + camera.y);
+            sendCursorState(myCursor.x, myCursor.y);
+            
+            if (!e.shiftKey && coords.x >= 250 && coords.x <= 310 && coords.y >= 130 && coords.y <= 190) {
+                const col = Math.floor((coords.x - 250) / 20);
+                const row = Math.floor((coords.y - 130) / 20);
+                const idx = row * 3 + col;
+                
+                let nextPiece = tttState[idx] === '' ? 'X' : (tttState[idx] === 'X' ? 'O' : '');
+                tttState[idx] = nextPiece;
+                
+                if (client.connected) {
+                    client.publish(topic, JSON.stringify({ type: 'ttt', cell: idx, val: nextPiece, sender: myId }), { qos: 1 });
+                }
+                return;
+            }
+
+            if ((e.pointerType === 'touch' && touchMode === 'scroll') || e.shiftKey) {
+                isPanning = true;
+                startTouchX = e.clientX;
+                startTouchY = e.clientY;
+                return;
+            }
+
+            activePointers[e.pointerId] = { x: coords.x, y: coords.y };
+            if (coords.x >= 0 && coords.x < 320 && coords.y >= 0 && coords.y < 200) {
+                paintAtCanvasCoord(coords.x, coords.y);
+            }
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            const coords = getCanvasCoords(e.clientX, e.clientY);
+            myCursor.x = Math.floor(coords.x + camera.x);
+            myCursor.y = Math.floor(coords.y + camera.y);
+            sendCursorState(myCursor.x, myCursor.y);
+
+            if (isPanning) {
+                const dx = e.clientX - startTouchX;
+                const dy = e.clientY - startTouchY;
+                
+                camera.x = Math.max(0, Math.min(camera.maxX, camera.x - dx));
+                camera.y = Math.max(0, Math.min(camera.maxY, camera.y - dy));
+                
+                startTouchX = e.clientX;
+                startTouchY = e.clientY;
+                return;
+            }
+
+            if (activePointers[e.pointerId]) {
+                const p = activePointers[e.pointerId];
+                if (coords.x >= 0 && coords.x < 320 && coords.y >= 0 && coords.y < 200) {
+                    paintAtCanvasCoord(coords.x, coords.y);
+                }
+                p.x = coords.x; p.y = coords.y;
+            }
+        });
+
+        window.addEventListener('pointerup', (e) => {
+            isPanning = false;
+            delete activePointers[e.pointerId];
+        });
+        window.addEventListener('pointercancel', (e) => {
+            isPanning = false;
+            delete activePointers[e.pointerId];
+        });
+
+        function paintAtCanvasCoord(canvasX, canvasY) {
+            const worldX = Math.floor((canvasX + camera.x) / TILE_SIZE);
+            const worldY = Math.floor((canvasY + camera.y) / TILE_SIZE);
+
+            if (worldX >= 0 && worldX < WORLD_COLS && worldY >= 0 && worldY < WORLD_ROWS) {
+                const index = worldY * WORLD_COLS + worldX;
+                const currentName = tabNameInput.value.trim() || 'Anonymous';
+                
+                if (worldTiles[index] !== selectedColorIndex || tileOwnerIds[index] !== myId) {
+                    worldTiles[index] = selectedColorIndex;
+                    tileOwners[index] = currentName;
+                    tileOwnerIds[index] = myId;
+                    
+                    if (client.connected) {
+                        const packet = { type: 'tile', index, val: selectedColorIndex, owner: currentName, ownerId: myId, sender: myId };
+                        client.publish(topic, JSON.stringify(packet), { qos: 1 });
+                    }
+                }
+            }
+        }
+
+        const topic = 'my/secret/tile/world/v7/x8f72j9a-channel';
+        const client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', { 
+            clean: false, 
+            clientId: myId,
+            will: {
+                topic: topic,
+                payload: JSON.stringify({ type: 'leave', sender: myId }),
+                qos: 1,
+                retain: false
+            }
+        });
+
+        // Graceful disconnect on tab close/unload
+        window.addEventListener('beforeunload', () => {
+            if (client.connected) {
+                client.publish(topic, JSON.stringify({ type: 'leave', sender: myId }), { qos: 1 });
+            }
+        });
+
+        client.on('connect', () => {
+            document.getElementById('connectionStatus').textContent = 'Connected (Sync Active)';
+            client.subscribe(topic, () => {
+                client.publish(topic, JSON.stringify({ type: 'request_sync', sender: myId }), { qos: 0 });
+                sendCursorState(myCursor.x, myCursor.y);
+            });
+        });
+
+        client.on('message', (t, payload) => {
+            try {
+                const data = JSON.parse(payload.toString());
+                if (!data) return;
+
+                switch(data.type) {
+                    case 'reset':
+                        worldTiles.fill(0); tileOwners.fill(''); tileOwnerIds.fill(''); tttState.fill(''); chatHistory = []; chatBox.innerHTML = '';
+                        break;
+                    case 'tile':
+                        if (data.sender === myId) return;
+                        worldTiles[data.index] = data.val;
+                        tileOwners[data.index] = data.owner;
+                        if (data.ownerId) tileOwnerIds[data.index] = data.ownerId;
+                        break;
+                    case 'name_change':
+                        if (data.sender === myId) return;
+                        for (let i = 0; i < WORLD_COLS * WORLD_ROWS; i++) {
+                            if (tileOwnerIds[i] === data.ownerId) {
+                                tileOwners[i] = data.newName;
+                            }
+                        }
+                        chatHistory.forEach(msg => {
+                            if (msg.senderId === data.ownerId) {
+                                msg.name = data.newName;
+                            }
+                        });
+                        rebuildChatBox();
+                        break;
+                    case 'leave':
+                        if (data.sender === myId) return;
+                        delete activeCursors[data.sender];
+                        break;
+                    case 'full':
+                        if (data.sender === myId) return;
+                        for (let i = 0; i < worldTiles.length; i++) {
+                            worldTiles[i] = data.tiles[i] || 0;
+                            tileOwners[i] = data.owners[i] || '';
+                            if (data.ownerIds) tileOwnerIds[i] = data.ownerIds[i] || '';
+                        }
+                        if (data.ttt) tttState = data.ttt;
+                        chatHistory = data.chat || [];
+                        rebuildChatBox();
+                        break;
+                    case 'request_sync':
+                        if (data.sender === myId) return;
+                        client.publish(topic, JSON.stringify({ type: 'full', tiles: worldTiles, owners: tileOwners, ownerIds: tileOwnerIds, ttt: tttState, chat: chatHistory, sender: myId }), { qos: 1 });
+                        client.publish(topic, JSON.stringify({ type: 'cursor', x: myCursor.x, y: myCursor.y, name: tabNameInput.value.trim() || 'Anonymous', sender: myId }), { qos: 0 });
+                        break;
+                    case 'cursor':
+                        if (data.sender === myId) return;
+                        activeCursors[data.sender] = { x: data.x, y: data.y, name: data.name, lastSeen: Date.now() };
+                        break;
+                    case 'chat':
+                        if (data.sender === myId) return;
+                        chatHistory.push({ senderId: data.senderId || data.sender, name: data.name, text: data.text });
+                        if (chatHistory.length > 50) chatHistory.shift();
+                        addChatMessage(data.name, data.text);
+                        break;
+                    case 'ttt':
+                        if (data.sender === myId) return;
+                        tttState[data.cell] = data.val;
+                        break;
+                }
+            } catch (err) { console.error("MQTT Parse Error", err); }
+        });
+
+        let throttleCursor = 0;
+        function sendCursorState(worldX, worldY) {
+            if (client.connected && Date.now() - throttleCursor > 50) {
+                throttleCursor = Date.now();
+                client.publish(topic, JSON.stringify({ type: 'cursor', x: worldX, y: worldY, name: tabNameInput.value.trim() || 'Anonymous', sender: myId }), { qos: 0 });
+            }
+        }
+
+        // Clean 3-second update heartbeat timer to guarantee presence stays active
+        setInterval(() => {
+            if (client.connected) {
+                sendCursorState(myCursor.x, myCursor.y);
+            }
+        }, 3000);
+
+        function updateActiveUsersUI() {
+            const now = Date.now();
+            let html = `<div><span style="color: #10b981;">●</span> ${tabNameInput.value.trim() || 'Anonymous'} (You): ${myCursor.x}, ${myCursor.y}</div>`;
+            for (let id in activeCursors) {
+                // 15-second cutoff window before dropping stale users
+                if (now - activeCursors[id].lastSeen > 15000) {
+                    delete activeCursors[id];
+                } else {
+                    let cur = activeCursors[id];
+                    html += `<div><span style="color: #38bdf8;">●</span> ${cur.name}: ${Math.floor(cur.x)}, ${Math.floor(cur.y)}</div>`;
+                }
+            }
+            if (activeUsersBox.innerHTML !== html) activeUsersBox.innerHTML = html;
+        }
+
+        function gameLoop() {
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(0, 0, 320, 200);
+
+            const startCol = Math.floor(camera.x / TILE_SIZE);
+            const endCol = Math.min(WORLD_COLS, Math.ceil((camera.x + 320) / TILE_SIZE));
+            const startRow = Math.floor(camera.y / TILE_SIZE);
+            const endRow = Math.min(WORLD_ROWS, Math.ceil((camera.y + 200) / TILE_SIZE));
+
+            for (let row = startRow; row < endRow; row++) {
+                for (let col = startCol; col < endCol; col++) {
+                    const index = row * WORLD_COLS + col;
+                    const colorIdx = worldTiles[index];
+                    const drawX = (col * TILE_SIZE) - camera.x;
+                    const drawY = (row * TILE_SIZE) - camera.y;
+
+                    ctx.fillStyle = COLORS[colorIdx] || COLORS[0];
+                    ctx.fillRect(drawX, drawY, TILE_SIZE, TILE_SIZE);
+                    ctx.strokeStyle = '#1e293b';
+                    ctx.lineWidth = 0.5;
+                    ctx.strokeRect(drawX, drawY, TILE_SIZE, TILE_SIZE);
+                }
+            }
+
+            for (let id in activeCursors) {
+                let cur = activeCursors[id];
+                let screenX = cur.x - camera.x;
+                let screenY = cur.y - camera.y;
+
+                if (screenX >= -10 && screenX <= 330 && screenY >= -10 && screenY <= 210) {
+                    ctx.fillStyle = '#38bdf8';
+                    ctx.beginPath();
+                    ctx.arc(screenX, screenY, 3, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.fillStyle = '#ffffff';
+                    ctx.font = '8px monospace';
+                    ctx.fillText(`${cur.name} (${Math.floor(cur.x)}, ${Math.floor(cur.y)})`, screenX + 6, screenY + 3);
+                }
+            }
+
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+            ctx.fillRect(250, 130, 60, 60);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(270, 130); ctx.lineTo(270, 190);
+            ctx.moveTo(290, 130); ctx.lineTo(290, 190);
+            ctx.moveTo(250, 150); ctx.lineTo(310, 150);
+            ctx.moveTo(250, 170); ctx.lineTo(310, 170);
+            ctx.stroke();
+
+            ctx.lineWidth = 2;
+            for (let i = 0; i < 9; i++) {
+                if (tttState[i]) {
+                    const cx = 250 + (i % 3) * 20 + 10;
+                    const cy = 130 + Math.floor(i / 3) * 20 + 10;
+                    ctx.strokeStyle = tttState[i] === 'X' ? '#ef4444' : '#10b981';
+                    ctx.beginPath();
+                    if (tttState[i] === 'X') {
+                        ctx.moveTo(cx - 5, cy - 5); ctx.lineTo(cx + 5, cy + 5);
+                        ctx.moveTo(cx + 5, cy - 5); ctx.lineTo(cx - 5, cy + 5);
+                    } else if (tttState[i] === 'O') {
+                        ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+                    }
+                    ctx.stroke();
+                }
+            }
+            
+            updateActiveUsersUI();
+            requestAnimationFrame(gameLoop);
+        }
+
+        requestAnimationFrame(gameLoop);
+    </script>
+</body>
+</html>
